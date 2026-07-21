@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-callback"
+version = "0.1.0"
+description = "Resume a Codex CLI session when an experiment completes."
+requires-python = ">=3.10"
+
+[project.scripts]
+codex-callback = "codex_callback.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
