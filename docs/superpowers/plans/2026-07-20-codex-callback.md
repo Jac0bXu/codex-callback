@@ -4,7 +4,7 @@
 
 **Goal:** Build a Python CLI and Codex skill that resume the originating Codex CLI session exactly once when a detached experiment exits.
 
-**Architecture:** The standard-library package stores each run beneath `.codex-callback/runs/`. `run` launches an experiment and watcher; `callback` atomically claims the run then calls `codex exec resume` with final artifact paths. The `exec` wrapper extracts the Codex session ID from JSONL and provides it to commands created by that session.
+**Architecture:** The standard-library package stores each run beneath `.codex-callback/runs/`. `run` launches an experiment and watcher; `callback` atomically claims the run then calls `codex exec resume` with final artifact paths. The `exec` wrapper creates a launch token before starting Codex, captures its session ID from JSONL, and persists a launch-token-to-session mapping that experiment commands can resolve.
 
 **Tech Stack:** Python 3.10+ standard library, `unittest`, `pyproject.toml`, Markdown.
 
@@ -27,16 +27,17 @@
 - Create: `tests/test_state.py`
 - Modify: `README.md`
 
-**Interfaces:** `RunPaths`; `create_run(cwd: Path, command: list[str], session_id: str, name: str | None) -> RunPaths`; `read_manifest(paths: RunPaths) -> dict`; `write_manifest(paths: RunPaths, manifest: dict) -> None`.
+**Interfaces:** `RunPaths`; `create_run(cwd: Path, command: list[str], launch_id: str, name: str | None) -> RunPaths`; `read_manifest(paths: RunPaths) -> dict`; `write_manifest(paths: RunPaths, manifest: dict) -> None`.
 
 - [ ] **Step 1: Write the failing test**
 
 ```python
 def test_create_run_persists_argv_and_session(tmp_path: Path) -> None:
-    paths = create_run(tmp_path, ["python", "train.py", "--epochs", "2"], "thread-123", "trial")
+    paths = create_run(tmp_path, ["python", "train.py", "--epochs", "2"], "launch-123", "trial")
     manifest = read_manifest(paths)
     assert manifest["command"] == ["python", "train.py", "--epochs", "2"]
-    assert manifest["origin_session_id"] == "thread-123"
+    assert manifest["launch_id"] == "launch-123"
+    assert manifest["origin_session_id"] is None
 ```
 
 - [ ] **Step 2: Verify failure**
@@ -47,7 +48,7 @@ Expected: FAIL because `codex_callback.state` does not exist.
 
 - [ ] **Step 3: Implement the minimum store**
 
-Create a UUID-named run directory. Persist schema version, CWD, argv, session ID, timestamps, PID, status, exit code, and callback status. Use this implementation for all manifest writes:
+Create a UUID-named run directory. Persist schema version, CWD, argv, launch token, resolved origin session ID (initially null), timestamps, PID, status, exit code, and callback status. Use this implementation for all manifest writes:
 
 ```python
 def write_manifest(paths: RunPaths, manifest: dict) -> None:
@@ -77,18 +78,18 @@ git commit -m "feat: add run manifest storage"
 - Create: `tests/test_runner.py`
 - Modify: `README.md`
 
-**Interfaces:** `start_run(cwd: Path, command: list[str], session_id: str, name: str | None) -> RunPaths`; commands `run` and `status`.
+**Interfaces:** `start_run(cwd: Path, command: list[str], launch_id: str, name: str | None) -> RunPaths`; commands `run` and `status`.
 
 - [ ] **Step 1: Write failing tests**
 
 ```python
 def test_start_run_logs_output_and_marks_completed(tmp_path: Path) -> None:
-    paths = start_run(tmp_path, [sys.executable, "-c", "print('done')"], "thread-123", None)
+    paths = start_run(tmp_path, [sys.executable, "-c", "print('done')"], "launch-123", None)
     wait_for(lambda: read_manifest(paths)["status"] == "completed")
     assert paths.log_path.read_text() == "done\n"
     assert read_manifest(paths)["exit_code"] == 0
 
-def test_run_requires_origin_session() -> None:
+def test_run_requires_launch_token() -> None:
     with patch.dict(os.environ, {}, clear=True):
         assert main(["run", "--", "echo", "nope"]) == 2
 ```
@@ -137,7 +138,7 @@ git commit -m "feat: run detached experiments"
 
 ```python
 def test_callback_resumes_origin_once(tmp_path: Path) -> None:
-    paths = completed_run(tmp_path, session_id="thread-123", exit_code=1)
+    paths = completed_run(tmp_path, launch_id="launch-123", session_id="thread-123", exit_code=1)
     with patch("codex_callback.callback.subprocess.run",
                return_value=subprocess.CompletedProcess([], 0)) as run:
         assert deliver_callback(paths)
@@ -146,7 +147,7 @@ def test_callback_resumes_origin_once(tmp_path: Path) -> None:
     assert run.call_args.args[0][:4] == ["codex", "exec", "resume", "thread-123"]
 
 def test_callback_failure_is_persisted(tmp_path: Path) -> None:
-    paths = completed_run(tmp_path, session_id="thread-123", exit_code=1)
+    paths = completed_run(tmp_path, launch_id="launch-123", session_id="thread-123", exit_code=1)
     with patch("codex_callback.callback.subprocess.run", side_effect=OSError("missing")):
         assert not deliver_callback(paths)
     assert read_manifest(paths)["callback_status"] == "failed"
@@ -212,7 +213,7 @@ Expected: FAIL because `session.py` does not exist.
 
 - [ ] **Step 3: Implement wrapper and skill**
 
-Proxy `codex exec --json` stdout unchanged; parse JSON lines and record the first `thread_id`. Provide that ID to the Codex child environment as `CODEX_CALLBACK_SESSION_ID`. If no ID is exposed, return an actionable error; do not guess with `--last`.
+Before launching Codex, generate a launch token and set it as `CODEX_CALLBACK_LAUNCH_ID` in the child environment. Proxy `codex exec --json` stdout unchanged; parse JSON lines and record the first `thread_id` in `.codex-callback/sessions/<launch-token>.json`. `run` persists the inherited token, and the watcher resolves the mapping before callback delivery. If no ID is exposed, persist the unresolved state and return an actionable error; do not guess with `--last`.
 
 Create skill frontmatter triggered by long-running experiments, simulations, benchmarks, and training. The body requires `codex-callback run -- <argv>`, requires the agent to end its turn after launch, and requires manifest/log inspection when resumed. Generate its `openai.yaml` using the installed skill creator.
 
@@ -242,7 +243,7 @@ git commit -m "feat: add session launcher and skill"
 def test_failure_resumes_saved_session(tmp_path: Path) -> None:
     result = invoke_cli(
         tmp_path, ["run", "--", sys.executable, "-c", "raise SystemExit(3)"],
-        env={"CODEX_CALLBACK_SESSION_ID": "thread-123", "PATH": fake_codex_path},
+        env={"CODEX_CALLBACK_LAUNCH_ID": "launch-123", "PATH": fake_codex_path},
     )
     paths = paths_from_run_id(tmp_path, result.stdout)
     wait_for(lambda: read_manifest(paths)["callback_status"] == "delivered")
@@ -270,4 +271,3 @@ Expected: tests PASS; no whitespace errors; only intended files are staged.
 git add .gitignore tests/test_e2e.py README.md
 git commit -m "test: cover callback workflow"
 ```
-
